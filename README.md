@@ -26,7 +26,7 @@ Compiled releases found in the [RELEASES](https://github.com/waffl3ss/SpiSuite/r
 
 If building from source:
 ```
-go mod init GoKnock
+go mod init SpiSuite
 go mod tidy
 go build
 ```
