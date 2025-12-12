@@ -1,8 +1,18 @@
-# SpiSuite - v0.4
+# SpiSuite - v0.9
 
 ### Please make sure to read the README before using SpiSuite. 
 
-v0.4 - Initial Release
+v0.9 - QoL and Success fixes
+- Implemented progress bars throughout for better tracking of current status in modules
+- Fixed the Hunter.io scraping module, now outputs correctly ("First Last" if default mangle (mode 0) or the email value if any other mode)
+- Fixed LinkedIn and JobSpi to use the same Company information, as well as the same login session, so that its not asking for things twice or creating too many login attempts.
+- LinkedIn has some heavy rate limiting when going through the expierence enumeration. Its not something I have found a way around currently. So you'll only get back a select number of users job inforamtion from the JobSpi function...
+- No longer providing release binaries... if you cant build it, dont use it...
+- Other QoL fixes for speed and reliability.
+- NOTE: If you run SpiSuite or any LinkedIn enumeration to often (like more than twice), you will get drastically reduced results. 
+
+
+v0.4 - Initial Release in Go
 - This is a combination of NameSpi and JobSpi in a single tool. 
 
 This tool is designed to create a list of employees for a company of your choice. It pulls from LinkedIn and/or Hunter.io, as well as the options to include statistically likely names (250k) and then mangle the output. The inclusion of JobSpi now allows the script to include employee information from LinkedIn about the employees current job, job role, length at job, location, and full name.
@@ -22,9 +32,6 @@ This tool is designed to create a list of employees for a company of your choice
 ------------------------------------------------------------------------------------
 
 ### Installation:
-Compiled releases found in the [RELEASES](https://github.com/waffl3ss/SpiSuite/releases) page.
-
-If building from source:
 ```
 go mod init SpiSuite
 go mod tidy
@@ -43,7 +50,7 @@ go build
 d8'   .8P 88.  .88 88 d8'   .8P 88.  .88 88   88   88.  ...
  Y88888P  88Y888P' dP  Y88888P  `88888P' dP   dP   `88888P'
           88
-          dP       #Waffl3ss                  v0.4
+          dP       #Waffl3ss                  v0.9
 
   -c string
         Company to search for

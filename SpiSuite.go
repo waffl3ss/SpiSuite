@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 
 const (
 	UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/114.0"
-	Version   = "0.4"
+	Version   = "0.9"
 	Banner    = "\n" +
 		".d88888b           oo .d88888b           oo   dP            \n" +
 		"88.    \"'             88.    \"'               88            \n" +
@@ -37,7 +38,6 @@ const (
 		"\n"
 )
 
-// Logger with custom format
 type Logger struct {
 	debugMode bool
 }
@@ -67,11 +67,6 @@ func (l *Logger) Debug(format string, args ...interface{}) {
 	}
 }
 
-func (l *Logger) Warning(format string, args ...interface{}) {
-	l.log("WARNING", format, args...)
-}
-
-// Config struct for YAML
 type Config struct {
 	CompanyName      string `yaml:"CompanyName"`
 	CompanyID        string `yaml:"CompanyID"`
@@ -81,62 +76,47 @@ type Config struct {
 	HunterIOKey      string `yaml:"HunterIOKey"`
 }
 
-// Experience represents a work experience entry
 type Experience struct {
 	Title          string `json:"title"`
 	Company        string `json:"company"`
 	Location       string `json:"location"`
 	Duration       string `json:"duration"`
 	EmploymentType string `json:"employment_type"`
-	StartDate      string `json:"start_date"`
-	EndDate        string `json:"end_date"`
 }
 
-// Employee struct for job enumeration
 type JobEmployee struct {
 	FullName    string       `json:"full_name"`
 	URN         string       `json:"urn"`
 	Experiences []Experience `json:"experiences"`
 }
 
-// Employee struct for basic name enumeration
-type Employee struct {
-	FirstName string
-	LastName  string
-	FullName  string
-}
-
-// LinkedIn Session struct to hold login session
 type LinkedInSession struct {
-	Client            *http.Client
-	CSRFToken         string
-	AjaxToken         string
-	SpecialCookieList string
-	Logger            *Logger
+	Client    *http.Client
+	AjaxToken string
 }
 
-// Hunter.io response structs
 type HunterResponse struct {
 	Data struct {
-		Emails []struct {
+		Domain  string `json:"domain"`
+		Pattern string `json:"pattern"`
+		Emails  []struct {
+			Value     string `json:"value"`
 			FirstName string `json:"first_name"`
 			LastName  string `json:"last_name"`
 		} `json:"emails"`
-		Pattern string `json:"pattern"`
 	} `json:"data"`
 }
 
 type HunterAccount struct {
 	PlanName string `json:"plan_name"`
 	Requests struct {
-		Searches struct {
-			Available int `json:"available"`
-			Used      int `json:"used"`
-		} `json:"searches"`
+		Credits struct {
+			Available float64 `json:"available"`
+			Used      float64 `json:"used"`
+		} `json:"credits"`
 	} `json:"requests"`
 }
 
-// Global variables
 var (
 	logger                *Logger
 	linkedInNamesList     []string
@@ -148,9 +128,43 @@ var (
 	retrySecCheck         = 1
 	retryLILogin          = 1
 	linkedinSession       *LinkedInSession
+	outputMu              sync.Mutex
 )
 
-// Command line arguments
+func clearLine() {
+	fmt.Print("\r\033[K")
+}
+
+func printProgressBar(current, total int) {
+	width := 50
+	var progress float64
+	if total > 0 {
+		progress = float64(current) / float64(total)
+	}
+	filled := int(progress * float64(width))
+
+	bar := "["
+	for i := 0; i < width; i++ {
+		if i < filled {
+			bar += "="
+		} else if i == filled && filled < width {
+			bar += ">"
+		} else {
+			bar += " "
+		}
+	}
+	bar += fmt.Sprintf("] %d/%d (%.1f%%)", current, total, progress*100)
+
+	fmt.Print("\r" + bar)
+}
+
+func finishProgressBar() {
+	outputMu.Lock()
+	defer outputMu.Unlock()
+	clearLine()
+	fmt.Println()
+}
+
 var (
 	company             string
 	companyid           string
@@ -192,7 +206,6 @@ func LinkedInLogin() *LinkedInSession {
 		os.Exit(0)
 	}
 
-	// Create Login Session and Hold Cookies
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		logger.Debug("Failed to create cookie jar: %v", err)
@@ -215,10 +228,8 @@ func LinkedInLogin() *LinkedInSession {
 
 	session := &LinkedInSession{
 		Client: client,
-		Logger: logger,
 	}
 
-	// Get initial login page to collect cookies
 	req, _ := http.NewRequest("GET", "https://www.linkedin.com/uas/login?trk=guest_homepage-basic_nav-header-signin", nil)
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := client.Do(req)
@@ -228,14 +239,12 @@ func LinkedInLogin() *LinkedInSession {
 	}
 	defer resp.Body.Close()
 
-	// Get CSRF cookie
 	var csrfCookie string
 	loginURL, _ := url.Parse("https://www.linkedin.com/uas/login")
 	cookies := jar.Cookies(loginURL)
 
 	for _, cookie := range cookies {
 		if cookie.Name == "bcookie" {
-			// Extract CSRF token from bcookie value
 			parts := strings.Split(cookie.Value, "&")
 			if len(parts) > 1 {
 				csrfCookie = strings.Trim(parts[1], "\"")
@@ -248,9 +257,6 @@ func LinkedInLogin() *LinkedInSession {
 		}
 	}
 
-	session.CSRFToken = csrfCookie
-
-	// Conduct Login and Store in Session
 	formData := url.Values{
 		"session_key":      {linkedin_username},
 		"session_password": {linkedin_password},
@@ -271,7 +277,6 @@ func LinkedInLogin() *LinkedInSession {
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	bodyStr := string(bodyBytes)
 
-	// Check if we're redirected to a challenge page
 	if strings.Contains(resp.Request.URL.String(), "/checkpoint/challenge/") {
 		retrySecCheck++
 		logger.Debug("LinkedIn Challenge/Security Check detected - Bypass Attempt #%d", retrySecCheck)
@@ -286,7 +291,6 @@ func LinkedInLogin() *LinkedInSession {
 		return LinkedInLogin()
 	}
 
-	// Check for login success by looking for li_at cookie
 	cookies = jar.Cookies(loginURL)
 	liAtFound := false
 	var ajaxcookie string
@@ -315,16 +319,8 @@ func LinkedInLogin() *LinkedInSession {
 
 	logger.Debug("LinkedIn Login Successful")
 
-	// Build special cookie list
-	specialCookieList := ""
-	for _, cookie := range cookies {
-		specialCookieList += cookie.Name + "=" + cookie.Value + "; "
-	}
-
 	session.AjaxToken = ajaxcookie
-	session.SpecialCookieList = specialCookieList
 
-	// Update session headers for API requests
 	return session
 }
 
@@ -400,6 +396,8 @@ func nameSpi() {
 	currentCompanyID := companyid
 	if currentCompanyID == "" || currentCompanyID == "None" {
 		currentCompanyID = companyIDSearch()
+		// Store back to global so jobSpi can reuse it
+		companyid = currentCompanyID
 	}
 
 	if currentCompanyID == "" {
@@ -444,12 +442,27 @@ func nameSpi() {
 		}
 	}
 
-	logger.Info("Found %d possible employees", count)
-	fmt.Print(" - Running LinkedIn Enumeration...")
+	// Determine progress bar total and messaging
+	maxUsers := 1000
+	if count >= maxUsers {
+		logger.Info("Found %d potential users for NameSpi, querying the first %d", count, maxUsers)
+	} else {
+		logger.Info("Found %d potential users for NameSpi, querying all users", count)
+	}
 
 	// Page through results - limit to 1000 records (100 pages) due to LinkedIn limits
 	totalPages := int(math.Ceil(float64(count) / 10.0))
 	maxPages := min(totalPages, 100) // Stop at 1000 records (100 pages * 10 records per page)
+
+	// Progress bar uses the actual number we'll query (min of count or 1000)
+	progressTotal := min(count, maxUsers)
+
+	// Print initial progress bar (newline first to ensure clean line)
+	fmt.Println()
+	outputMu.Lock()
+	printProgressBar(0, progressTotal)
+	outputMu.Unlock()
+
 	for countNum := 0; countNum < maxPages; countNum++ {
 		pageQuery := "/voyager/api/graphql?variables=(start:" + strconv.Itoa(countNum*10) + ",origin:COMPANY_PAGE_CANNED_SEARCH,query:(flagshipSearchIntent:SEARCH_SRP,queryParameters:List((key:currentCompany,value:List(" + currentCompanyID + ")),(key:resultType,value:List(PEOPLE))),includeFiltersInResponse:false))&&queryId=voyagerSearchDashClusters.c4f33252de52295107ac12f946d34b0d"
 
@@ -510,9 +523,18 @@ func nameSpi() {
 		}
 
 		resp.Body.Close()
+
+		// Update progress bar after each page (10 users per page)
+		currentProgress := min((countNum+1)*10, progressTotal)
+		outputMu.Lock()
+		printProgressBar(currentProgress, progressTotal)
+		outputMu.Unlock()
+
 		time.Sleep(time.Duration(sleep) * time.Second)
 	}
-	fmt.Println(" Done")
+
+	// Finish progress bar
+	finishProgressBar()
 }
 
 func jobSpi() []JobEmployee {
@@ -570,11 +592,25 @@ func jobSpi() []JobEmployee {
 		}
 	}
 
-	logger.Info("Found %d possible employees for job enumeration", count)
-	fmt.Print(" - Running LinkedIn Job Enumeration...")
+	// Determine progress bar total and messaging
+	maxUsers := 1000
+	if count >= maxUsers {
+		logger.Info("Found %d potential users for JobSpi, querying the first %d", count, maxUsers)
+	} else {
+		logger.Info("Found %d potential users for JobSpi, querying all users", count)
+	}
 
 	totalPages := int(math.Ceil(float64(count) / 10.0))
 	maxPages := min(totalPages, 100)
+
+	// Progress bar uses the actual number we'll query (min of count or 1000)
+	progressTotal := min(count, maxUsers)
+
+	// Print initial progress bar (newline first to ensure clean line)
+	fmt.Println()
+	outputMu.Lock()
+	printProgressBar(0, progressTotal)
+	outputMu.Unlock()
 
 	for countNum := 0; countNum < maxPages; countNum++ {
 		pageQuery := "/voyager/api/graphql?variables=(start:" + strconv.Itoa(countNum*10) + ",origin:COMPANY_PAGE_CANNED_SEARCH,query:(flagshipSearchIntent:SEARCH_SRP,queryParameters:List((key:currentCompany,value:List(" + currentCompanyID + ")),(key:resultType,value:List(PEOPLE))),includeFiltersInResponse:false))&&queryId=voyagerSearchDashClusters.c4f33252de52295107ac12f946d34b0d"
@@ -619,13 +655,36 @@ func jobSpi() []JobEmployee {
 		}
 
 		resp.Body.Close()
+
+		// Update progress bar after each page (10 users per page)
+		currentProgress := min((countNum+1)*10, progressTotal)
+		outputMu.Lock()
+		printProgressBar(currentProgress, progressTotal)
+		outputMu.Unlock()
+
 		time.Sleep(time.Duration(sleep/2) * time.Second)
 	}
-	fmt.Println(" Done")
 
-	logger.Info("LinkedIn enumeration completed: %d employees found", len(linkedinEmployeeList))
+	// Finish progress bar
+	finishProgressBar()
 
-	fmt.Printf(" - Parsing Employment Details for %d employees...\n", len(linkedinEmployeeList))
+	logger.Info("JobSpi enumeration completed: %d employee profiles found", len(linkedinEmployeeList))
+	logger.Info("JobSpi Parsing Employment Details...")
+
+	// Tracking counters
+	noExperienceData := 0
+	noCurrentPosition := 0
+	successCount := 0
+
+	// Progress bar for employee parsing
+	totalEmployees := len(linkedinEmployeeList)
+	fmt.Println()
+	outputMu.Lock()
+	printProgressBar(0, totalEmployees)
+	outputMu.Unlock()
+
+	consecutiveEmpty := 0
+	rateLimitPauses := 0
 
 	for i, employee := range linkedinEmployeeList {
 		parts := strings.Split(employee, ",")
@@ -634,10 +693,6 @@ func jobSpi() []JobEmployee {
 		}
 		fullName := parts[0]
 		fsdurn := parts[1]
-
-		if i%50 == 0 {
-			fmt.Printf("   Processing employee %d/%d\n", i+1, len(linkedinEmployeeList))
-		}
 
 		experienceURL := fmt.Sprintf("https://www.linkedin.com/voyager/api/graphql?includeWebMetadata=false&variables=(profileUrn:urn%%3Ali%%3Afsd_profile%%3A%s,sectionType:experience,locale:en_US)&queryId=voyagerIdentityDashProfileComponents.7f5e16224b53da3d4b722ed8f8f5fbf8", fsdurn)
 
@@ -663,7 +718,25 @@ func jobSpi() []JobEmployee {
 			continue
 		}
 
+		// Check for rate limit / fuse error
+		bodyStr := string(bodyBytes)
+		isRateLimited := strings.Contains(bodyStr, "Fuse limit") || strings.Contains(bodyStr, "RATE_LIMITED") || len(bodyBytes) < 600
+
 		experiences := parseLinkedInExperienceJSON(experienceData)
+
+		if len(experiences) == 0 && isRateLimited {
+			consecutiveEmpty++
+			// If 10+ consecutive empty responses, we're definitely rate limited - pause once
+			if consecutiveEmpty >= 10 && rateLimitPauses < 3 {
+				rateLimitPauses++
+				logger.Info("JobSpi Rate limit detected (%d consecutive empty), pausing 60 seconds...", consecutiveEmpty)
+				time.Sleep(60 * time.Second)
+				consecutiveEmpty = 0
+			}
+		} else if len(experiences) > 0 {
+			consecutiveEmpty = 0 // Reset on success
+		}
+
 		companyDurations := extractCompanyDurations(experienceData)
 		experiences = cleanExperiences(experiences)
 		currentPositions := extractCurrentPositions(experiences)
@@ -674,22 +747,37 @@ func jobSpi() []JobEmployee {
 			}
 		}
 
-		if len(currentPositions) > 0 {
+		if len(experiences) == 0 {
+			noExperienceData++
+		} else if len(currentPositions) == 0 {
+			noCurrentPosition++
+		} else {
+			successCount++
 			experiencesList := make([]Experience, len(currentPositions))
-			for i, exp := range currentPositions {
-				experiencesList[i] = *exp
+			for j, exp := range currentPositions {
+				experiencesList[j] = *exp
 			}
 
-			employee := JobEmployee{
+			emp := JobEmployee{
 				FullName:    fullName,
 				URN:         fsdurn,
 				Experiences: experiencesList,
 			}
-			employees = append(employees, employee)
+			employees = append(employees, emp)
 		}
+
+		// Update progress bar
+		outputMu.Lock()
+		printProgressBar(i+1, totalEmployees)
+		outputMu.Unlock()
 
 		time.Sleep(time.Duration(sleep/2) * time.Second)
 	}
+
+	// Finish progress bar
+	finishProgressBar()
+
+	logger.Info("JobSpi Results: %d with current positions, %d no experience data, %d no current position found", successCount, noExperienceData, noCurrentPosition)
 
 	return employees
 }
@@ -736,7 +824,7 @@ func outputJobSpiCSV(employees []JobEmployee, baseOutputFile string) {
 		}
 	}
 
-	logger.Info("Job enumeration CSV output written to %s", csvFileName)
+	logger.Info("JobSpi CSV output written to %s", csvFileName)
 }
 
 func hunterLookup() {
@@ -754,46 +842,47 @@ func hunterLookup() {
 
 	// Get account information
 	accountURL := fmt.Sprintf("https://api.hunter.io/v2/account?api_key=%s", hunterApiKey)
-	resp, err := client.Get(accountURL)
+	accountHTTPResp, err := client.Get(accountURL)
 	if err != nil {
 		logger.Debug("Hunter module exception: %v", err)
 		return
 	}
-	defer resp.Body.Close()
 
 	var accountResp struct {
 		Data HunterAccount `json:"data"`
 	}
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(accountHTTPResp.Body)
+	accountHTTPResp.Body.Close()
+
 	if err := json.Unmarshal(body, &accountResp); err != nil {
 		logger.Debug("Hunter module exception: %v", err)
 		return
 	}
 
-	hunterAvailableSearches := accountResp.Data.Requests.Searches.Available
-	hunterUsedSearches := accountResp.Data.Requests.Searches.Used
-	hunterRemainingSearches := hunterAvailableSearches - hunterUsedSearches
+	hunterAvailableCredits := accountResp.Data.Requests.Credits.Available
+	hunterUsedCredits := accountResp.Data.Requests.Credits.Used
+	hunterRemainingCredits := int(hunterAvailableCredits - hunterUsedCredits)
 
-	if !confirmAction(fmt.Sprintf("\n%d Searches Remaining, Continue? [Y/n] ", hunterRemainingSearches)) {
-		logger.Error("Not pulling names from Hunter.IO")
+	logger.Info("Hunter.io Credits Remaining: %d", hunterRemainingCredits)
+	if !confirmAction("Continue? [Y/n] ") {
+		logger.Error("Not pulling names from Hunter.io")
 		return
 	}
-	fmt.Println()
 
-	// Domain search
 	searchURL := fmt.Sprintf("https://api.hunter.io/v2/domain-search?domain=%s&api_key=%s", hunterDomain, hunterApiKey)
-	resp, err = client.Get(searchURL)
+	searchHTTPResp, err := client.Get(searchURL)
 	if err != nil {
 		logger.Debug("Hunter module exception: %v", err)
 		return
 	}
-	defer resp.Body.Close()
 
 	var searchResp HunterResponse
-	body, _ = io.ReadAll(resp.Body)
+	body, _ = io.ReadAll(searchHTTPResp.Body)
+	searchHTTPResp.Body.Close()
+
 	if err := json.Unmarshal(body, &searchResp); err != nil {
-		logger.Debug("Hunter module exception: %v", err)
+		logger.Debug("Hunter module JSON parse exception: %v", err)
 		return
 	}
 
@@ -801,19 +890,43 @@ func hunterLookup() {
 	if domainHunterPattern == "" {
 		domainHunterPattern = "No pattern identified in Hunter.IO"
 	}
-	logger.Info("Email Pattern Identified: %s", domainHunterPattern)
-	logger.Info("Hunter.IO %s plan identified", accountResp.Data.PlanName)
+	logger.Info("Hunter.io Email Pattern Identified: %s", domainHunterPattern)
+	logger.Info("Hunter.io Plan: %s", accountResp.Data.PlanName)
+	logger.Info("Hunter.io Running Enumeration...")
 
-	fmt.Print(" - Running Hunter.IO Enumeration...")
+	hunterCount := 0
 	for _, email := range searchResp.Data.Emails {
-		firstName := email.FirstName
-		lastName := email.LastName
-		if firstName != "" && lastName != "" {
-			finalName := strings.ToUpper(firstName[:1]) + strings.ToLower(firstName[1:]) + " " + strings.ToUpper(lastName[:1]) + strings.ToLower(lastName[1:])
-			hunterNamesList = append(hunterNamesList, finalName)
+		if mangleMode == 0 {
+			// Use FirstName/LastName
+			firstName := email.FirstName
+			lastName := email.LastName
+			if firstName != "" && lastName != "" {
+				finalName := strings.ToUpper(firstName[:1]) + strings.ToLower(firstName[1:]) + " " + strings.ToUpper(lastName[:1]) + strings.ToLower(lastName[1:])
+				hunterNamesList = append(hunterNamesList, finalName)
+				hunterCount++
+			}
+		} else {
+			// Use email value without @domain.com portion - add directly to mangled list
+			emailValue := email.Value
+			if emailValue != "" && strings.Contains(emailValue, "@") {
+				username := strings.Split(emailValue, "@")[0]
+				mangledNamesList = append(mangledNamesList, username)
+				hunterCount++
+				if printnames {
+					// For print names, show "FirstName LastName : username"
+					firstName := email.FirstName
+					lastName := email.LastName
+					if firstName != "" && lastName != "" {
+						fullName := firstName + " " + lastName
+						mangledPrintNamesList = append(mangledPrintNamesList, fullName+" : "+username)
+					} else {
+						mangledPrintNamesList = append(mangledPrintNamesList, username+" : "+username)
+					}
+				}
+			}
 		}
 	}
-	fmt.Println(" Done")
+	logger.Info("Hunter.io Pulled %d Employees", hunterCount)
 }
 
 func statLikelyUsers() {
@@ -831,7 +944,7 @@ func statLikelyUsers() {
 	}
 	defer resp.Body.Close()
 
-	fmt.Print(" - Running StatLikely Enumeration...")
+	logger.Info("StatLikely Running Enumeration...")
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -843,7 +956,7 @@ func statLikelyUsers() {
 			statlikelyNamesList = append(statlikelyNamesList, statlikelyFullName)
 		}
 	}
-	fmt.Println(" Done")
+	logger.Info("StatLikely Pulled %d Names", len(statlikelyNamesList))
 }
 
 func mangleUsers(mangleMode int, nameList []string) {
@@ -930,7 +1043,6 @@ func loadYaml() *Config {
 	return &yamlcontents
 }
 
-// Utility functions
 func removeDiacritics(s string) string {
 	result := make([]rune, 0, len(s))
 	for _, r := range s {
@@ -988,7 +1100,6 @@ func min(a, b int) int {
 	return b
 }
 
-// Helper functions for safe map access
 func getStringFromMap(m map[string]interface{}, key string) string {
 	if val, ok := m[key]; ok {
 		if str, ok := val.(string); ok {
@@ -1026,7 +1137,6 @@ func getHiddenInput(prompt string) string {
 	return string(bytePassword)
 }
 
-// isLikelyDuration checks if text looks like a duration
 func isLikelyDuration(text string) bool {
 	if text == "" {
 		return false
@@ -1056,7 +1166,6 @@ func isLikelyDuration(text string) bool {
 	return false
 }
 
-// isLikelyEmploymentType checks if text looks like an employment type
 func isLikelyEmploymentType(text string) bool {
 	if text == "" {
 		return false
@@ -1072,7 +1181,6 @@ func isLikelyEmploymentType(text string) bool {
 	return false
 }
 
-// findCompanyNameInJSON finds company name from entity component
 func findCompanyNameInJSON(entityComponent map[string]interface{}) string {
 	if entityComponent == nil {
 		return ""
@@ -1113,7 +1221,6 @@ func findCompanyNameInJSON(entityComponent map[string]interface{}) string {
 	return ""
 }
 
-// findCompanyNameByURN finds company name by URN
 func findCompanyNameByURN(companyURN string, jsonData map[string]interface{}) string {
 	if companyURN == "" || jsonData == nil {
 		return ""
@@ -1189,7 +1296,6 @@ func findCompanyNameByURN(companyURN string, jsonData map[string]interface{}) st
 	return ""
 }
 
-// cleanExperiences removes duplicate and invalid experiences
 func cleanExperiences(experiences []*Experience) []*Experience {
 	var cleaned []*Experience
 	seenCombinations := make(map[string]bool)
@@ -1226,7 +1332,6 @@ func cleanExperiences(experiences []*Experience) []*Experience {
 	return cleaned
 }
 
-// extractCompanyDurations extracts company headers with total duration information
 func extractCompanyDurations(jsonData map[string]interface{}) map[string]string {
 	companyDurations := make(map[string]string)
 
@@ -1303,7 +1408,6 @@ func extractCompanyDurations(jsonData map[string]interface{}) map[string]string 
 	return companyDurations
 }
 
-// calculateCompanyDuration calculates duration for a specific company experience
 func calculateCompanyDuration(experience *Experience) string {
 	duration := experience.Duration
 	if duration == "" || duration == "N/A" {
@@ -1321,7 +1425,6 @@ func calculateCompanyDuration(experience *Experience) string {
 	return duration
 }
 
-// calculateTotalCompanyDuration calculates total duration across all positions at the same company
 func calculateTotalCompanyDuration(employee JobEmployee, targetCompany string) string {
 	var companyExperiences []Experience
 	for _, exp := range employee.Experiences {
@@ -1350,7 +1453,6 @@ func calculateTotalCompanyDuration(employee JobEmployee, targetCompany string) s
 	return longestDuration
 }
 
-// extractExperienceFromEntityComponent extracts experience information from entity component
 func extractExperienceFromEntityComponent(entityComponent map[string]interface{}, jsonData map[string]interface{}) *Experience {
 	if entityComponent == nil {
 		return nil
@@ -1519,7 +1621,6 @@ func extractExperienceFromEntityComponent(entityComponent map[string]interface{}
 	return experience
 }
 
-// parseLinkedInExperienceJSON parses LinkedIn experience JSON data
 func parseLinkedInExperienceJSON(jsonData map[string]interface{}) []*Experience {
 	included := getSliceFromMap(jsonData, "included")
 	if included == nil {
@@ -1570,7 +1671,6 @@ func parseLinkedInExperienceJSON(jsonData map[string]interface{}) []*Experience 
 	return experiences
 }
 
-// extractCurrentPositions filters for current positions only
 func extractCurrentPositions(experiences []*Experience) []*Experience {
 	var currentPositions []*Experience
 
@@ -1587,7 +1687,6 @@ func extractCurrentPositions(experiences []*Experience) []*Experience {
 func main() {
 	fmt.Print(Banner)
 
-	// Parse command line arguments
 	flag.StringVar(&company, "c", "", "Company to search for")
 	flag.StringVar(&companyid, "id", "", "Company ID to search for")
 	flag.IntVar(&sleep, "s", 5, "Time to sleep between requests")
@@ -1617,7 +1716,6 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Load YAML configuration
 	yamlcontents := loadYaml()
 	if yamlcontents != nil {
 		if linkedingen || jobspi {
@@ -1668,7 +1766,6 @@ func main() {
 			}
 		}
 	} else {
-		// Interactive prompts if no YAML file
 		if (linkedingen || jobspi) && companyid == "" && company == "" {
 			fmt.Print("     Company Name: ")
 			scanner := bufio.NewScanner(os.Stdin)
@@ -1703,7 +1800,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Check if output file exists and handle overwrite
 	if outputfile != "" {
 		if _, err := os.Stat(outputfile); err == nil {
 			if !confirmAction("Output File exists, overwrite? [Y/n] ") {
@@ -1714,64 +1810,51 @@ func main() {
 		}
 	}
 
-	// Execute LinkedIn enumeration
-	if linkedingen {
-		logger.Info("Pulling Company LinkedIn Employee Names")
+	if linkedingen || jobspi {
 		linkedinSession = LinkedInLogin()
-		if linkedinSession != nil {
-			nameSpi()
-			logger.Info("Pulled %d LinkedIn Employees", len(linkedInNamesList))
-		} else {
-			logger.Error("Errors Pulling LinkedIn Names")
+		if linkedinSession == nil {
+			logger.Error("Errors with LinkedIn login")
+			os.Exit(1)
 		}
 	}
 
-	// Execute Hunter.io enumeration
+	if linkedingen {
+		logger.Info("Pulling Company LinkedIn Employee Names")
+		nameSpi()
+		logger.Info("Pulled %d LinkedIn Employees for NameSpi", len(linkedInNamesList))
+	}
+
+	if jobspi {
+		employees := jobSpi()
+		if len(employees) > 0 {
+			outputJobSpiCSV(employees, outputfile)
+			logger.Info("JobSpi completed: %d employees with job details", len(employees))
+		} else {
+			logger.Error("No employee job data found")
+		}
+	}
+
 	if hunterIO {
 		logger.Info("Pulling emails from Hunter.io")
 		hunterLookup()
-		logger.Info("Pulled %d Hunter.io Employees", len(hunterNamesList))
 	}
 
-	// Execute JobSpi enumeration
-	if jobspi {
-		if linkedinSession == nil {
-			logger.Info("Pulling Company LinkedIn Employee Job Information")
-			linkedinSession = LinkedInLogin()
-		}
-		if linkedinSession != nil {
-			employees := jobSpi()
-			if len(employees) > 0 {
-				outputJobSpiCSV(employees, outputfile)
-				logger.Info("Job enumeration completed: %d employees with job details", len(employees))
-			} else {
-				logger.Error("No employee job data found")
-			}
-		} else {
-			logger.Error("Errors with LinkedIn login for job enumeration")
-		}
-	}
-
-	// Execute Statistically Likely enumeration
 	if statlikely {
-		if confirmAction("  Statistically Likely Option enabled, this will generate a VERY long list. Continue? [Y/n] ") {
-			logger.Info("Pulling names from Statistically Likely")
+		logger.Info("StatLikely Option enabled, this will generate a VERY long list")
+		if confirmAction("Continue? [Y/n] ") {
 			statLikelyUsers()
-			logger.Info("Pulled 248,231 Statistically Likely Names")
 		} else {
-			logger.Error("Not pulling names from Statistically Likely")
+			logger.Error("Not pulling names from StatLikely")
 		}
 	}
 
-	if len(linkedInNamesList) == 0 && len(hunterNamesList) == 0 && len(statlikelyNamesList) == 0 {
+	if len(linkedInNamesList) == 0 && len(hunterNamesList) == 0 && len(statlikelyNamesList) == 0 && len(mangledNamesList) == 0 {
 		logger.Error("No names obtained, Exiting...")
 		os.Exit(1)
 	}
 
-	// Combine and process all names
 	printNamesModifierList := append(append(linkedInNamesList, hunterNamesList...), statlikelyNamesList...)
 
-	// Remove duplicates
 	uniqueNames := make(map[string]bool)
 	for _, name := range printNamesModifierList {
 		if !uniqueNames[name] {
@@ -1786,7 +1869,6 @@ func main() {
 	totalPotentialUsers := len(printNamesFullList)
 	totalPotentialUsersMangled := len(mangledNamesList)
 
-	// Write output file
 	if outputfile != "" {
 		file, err := os.Create(outputfile)
 		if err != nil {
@@ -1806,7 +1888,6 @@ func main() {
 		}
 	}
 
-	// Print names to screen
 	if printnames {
 		fmt.Println()
 		if mangleMode == 0 {
@@ -1821,7 +1902,6 @@ func main() {
 		fmt.Println()
 	}
 
-	// Final summary
 	if mangleMode == 0 {
 		logger.Info("Found a total of %d potential usernames", totalPotentialUsers)
 	} else {
