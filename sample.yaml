@@ -1,5 +1,7 @@
 LinkedInUsername: "your_email@example.com"
 LinkedInPassword: "your_password"
+# Optional: a browser li_at cookie. When set, username/password are not used.
+LinkedInCookie: ""
 CompanyName: "Target Company"
 CompanyID: ""
 HunterIODomain: "targetcompany.com"
